@@ -1787,8 +1787,10 @@ def create_connector(
 
     # 4) If industry context is provided, trigger AI to generate rulebook BEFORE full scan
     if body.industry_context:
+        from utils.token_tracker import ProcessTokenTracker
         from utils.ai_helper import generate_rulebook_for_connector
-        generate_rulebook_for_connector(new_id, body.industry_context)
+        with ProcessTokenTracker(process_name="rulebook_generation", identifier=f"Connector_{new_id} ({body.industry_context})"):
+            generate_rulebook_for_connector(new_id, body.industry_context)
 
     # 5) Background full scan: skip quality until rules are approved
     background_tasks.add_task(run_scan, new_id, True)

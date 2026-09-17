@@ -145,8 +145,10 @@ def upload_rulebook(
     # Graph DB Integration (ArangoDB First)
     from utils.graph_helper import graph_db
     from utils.ai_helper import extract_rules_from_rulebook
+    from utils.token_tracker import ProcessTokenTracker
     try:
-        extraction_data = extract_rules_from_rulebook(content)
+        with ProcessTokenTracker(process_name="rulebook_rule_extraction", identifier=f"Rulebook_{file.filename}"):
+            extraction_data = extract_rules_from_rulebook(content)
         summary = extraction_data.get("rulebook_summary", "Rulebook uploaded.")
         graph_db.insert_rulebook(rb_id, file.filename, content, summary)
         

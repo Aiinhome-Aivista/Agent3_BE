@@ -7,12 +7,14 @@ grounded strictly in Python-supplied data.
 """
 
 import os
+import time
 import json
 import requests
 from typing import Dict, Any, List, Optional
 from dotenv import load_dotenv
 
 from utils.common import logger
+from utils.token_tracker import record_llm_call
 
 load_dotenv()
 
@@ -21,7 +23,7 @@ MISTRAL_MODE = os.getenv("MISTRAL_MODE", "Cloud")
 if MISTRAL_MODE.lower() == "local":
     MISTRAL_API_KEY = "local" # Dummy key for local endpoints
     MISTRAL_MODEL = os.getenv("MISTRAL_LOCAL_MODEL", "mistral:latest")
-    _base_url = os.getenv("MISTRAL_LOCAL_URL", "http://122.163.121.176:3038").rstrip("/")
+    _base_url = os.getenv("MISTRAL_LOCAL_URL", "http://122.163.121.176:3041").rstrip("/")
     if _base_url.endswith("/v1/chat/completions") or _base_url.endswith("/api/chat"):
         MISTRAL_API_URL = _base_url
     else:
@@ -40,9 +42,16 @@ LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
 # ----------------------------------------------------------------------
 # Low-level chat helper
 # ----------------------------------------------------------------------
-def _chat(system: str, user: str, timeout: int = 60, max_tokens: int = 1500) -> str:
+def _chat(
+    system: str,
+    user: str,
+    timeout: int = 60,
+    max_tokens: int = 1500,
+    purpose: str = "General LLM Task",
+) -> str:
     if not MISTRAL_API_KEY:
         return ""
+    start_t = time.perf_counter()
     try:
         resp = requests.post(
             MISTRAL_API_URL,
@@ -61,18 +70,29 @@ def _chat(system: str, user: str, timeout: int = 60, max_tokens: int = 1500) -> 
             },
             timeout=timeout,
         )
+        duration_ms = int((time.perf_counter() - start_t) * 1000)
         if resp.status_code != 200:
             logger.warning(
                 "Mistral API non-200: %s %s", resp.status_code, resp.text[:200]
             )
             return ""
         data = resp.json()
-        return (
+        content = (
             (data.get("choices") or [{}])[0]
             .get("message", {})
             .get("content", "")
             .strip()
         )
+        # Record tokens & costs (terminal log + active process tracker)
+        record_llm_call(
+            prompt_text=f"{system}\n{user}",
+            response_text=content,
+            model=MISTRAL_MODEL,
+            purpose=purpose,
+            usage=data.get("usage"),
+            duration_ms=duration_ms,
+        )
+        return content
     except Exception as e:
         logger.error("Mistral call failed: %s", e)
         return ""
@@ -169,7 +189,7 @@ def analyze_issue(payload: Dict[str, Any]) -> Dict[str, str]:
     if graph_context:
         user_msg += f"\n\nHISTORICAL GRAPH CONTEXT:\n{graph_context}\nUse this context to inform your recommendation."
 
-    text = _chat(SYSTEM_PROMPT, user_msg)
+    text = _chat(SYSTEM_PROMPT, user_msg, purpose=f"Alert Root Cause Analysis (Alert: {alert_id or 'N/A'})")
     parsed = _parse_json_block(text)
     return {
         "contextual_summary":    parsed.get("contextual_summary", "")[:1000],
@@ -189,7 +209,7 @@ def summarize_monitoring_snapshot(snapshot: Dict[str, Any]) -> str:
         "Use only the metrics in the user message. <= 120 words. Plain prose."
     )
     user = "METRICS:\n" + json.dumps(snapshot, default=str)[:5000]
-    return _chat(sys, user)
+    return _chat(sys, user, purpose="Dashboard Health Snapshot Summary")
 
 
 def summarize_rulebook(content: str) -> str:
@@ -200,7 +220,7 @@ def summarize_rulebook(content: str) -> str:
         "rulebook in exactly 2-3 sentences. Focus on the core policies."
     )
     user = f"RULEBOOK CONTENT:\n{content[:8000]}"
-    return _chat(sys, user, max_tokens=150)
+    return _chat(sys, user, max_tokens=150, purpose="Rulebook Policy Summary")
 
 
 def extract_rules_from_rulebook(content: str) -> Dict[str, Any]:
@@ -211,7 +231,7 @@ def extract_rules_from_rulebook(content: str) -> Dict[str, Any]:
         sys_prompt = f.read()
 
     user_msg = f"RULEBOOK CONTENT:\n{content[:8000]}"
-    text = _chat(sys_prompt, user_msg, timeout=90, max_tokens=1500)
+    text = _chat(sys_prompt, user_msg, timeout=90, max_tokens=1500, purpose="Rulebook Rule Extraction")
     parsed = _parse_json_block(text)
     return parsed
 
@@ -319,7 +339,7 @@ def generate_rulebook_for_connector(connector_id: int, industry: str):
     )
     user_msg = f"BUSINESS CONTEXT:\n{industry}\n\nDATABASE SCHEMA:\n{schema_context}"
     print("========== DEBUG: Calling LLM via _chat... ==========")
-    text = _chat(sys_prompt, user_msg, timeout=90, max_tokens=1500)
+    text = _chat(sys_prompt, user_msg, timeout=90, max_tokens=1500, purpose=f"Rulebook Generation (Connector {connector_id} - {industry})")
     print(f"========== DEBUG: LLM Response received (length: {len(text)}). Parsing JSON... ==========")
     parsed = _parse_json_block(text)
     
@@ -846,7 +866,8 @@ def format_quality_report(
         f"{json.dumps(payload, default=str)[:7500]}"
     )
 
-    text   = _chat(sys, user_msg, timeout=120, max_tokens=2000)
+    asset_title = dataset_metadata.get("name") or f"Dataset_{dataset_metadata.get('id')}"
+    text   = _chat(sys, user_msg, timeout=120, max_tokens=2000, purpose=f"Quality Report Formatting for '{asset_title}'")
     parsed = _parse_json_block(text)
 
     base["trend"]              = parsed.get("trend") or \

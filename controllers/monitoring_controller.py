@@ -50,6 +50,7 @@ from utils.common import (
     detect_pii_in_column_name, detect_pii_in_samples, safe_json_dumps,
 )
 from utils.ai_helper import format_quality_report
+from utils.token_tracker import ProcessTokenTracker
 from utils.vector_helper import search_rule_books
 from utils import quality_engine as qe
 
@@ -1491,123 +1492,127 @@ def _run_quality_for_dataset(dataset_id: int, rb_ctx: Dict[str, Any]) -> Optiona
     dstype = (ds.get("dataset_type") or "").lower()
 
     previous_py = _load_previous_py_result(dataset_id)
+    target_label = f"Dataset_{dataset_id} ('{ds.get('dataset_name')}')"
 
-    try:
-        if ctype in ("mysql", "mssql") and dstype in ("table", "view"):
-            py_result = _check_mysql_table(dataset_id, cfg, ds)
+    with ProcessTokenTracker(process_name="quality_check_pipeline", identifier=target_label) as tracker:
+        try:
+            if ctype in ("mysql", "mssql") and dstype in ("table", "view"):
+                py_result = _check_mysql_table(dataset_id, cfg, ds)
 
-        elif ctype == "azure_adf" and dstype == "pipeline":
-            py_result = _check_pipeline(ds["connector_id"], cfg, ds, ctype)
+            elif ctype == "azure_adf" and dstype == "pipeline":
+                py_result = _check_pipeline(ds["connector_id"], cfg, ds, ctype)
 
-        elif ctype == "azure_adf" and dstype == "dataset":
-            py_result = _check_adf_dataset(ds["connector_id"], cfg, ds)
+            elif ctype == "azure_adf" and dstype == "dataset":
+                py_result = _check_adf_dataset(ds["connector_id"], cfg, ds)
 
-        elif ctype == "databricks" and dstype in ("pipeline", "job"):
-            py_result = _check_pipeline(ds["connector_id"], cfg, ds, ctype)
+            elif ctype == "databricks" and dstype in ("pipeline", "job"):
+                py_result = _check_pipeline(ds["connector_id"], cfg, ds, ctype)
 
-        elif ctype == "databricks" and dstype in ("table", "view"):
-            py_result = _check_databricks_uc_table(ds)
+            elif ctype == "databricks" and dstype in ("table", "view"):
+                py_result = _check_databricks_uc_table(ds)
 
-        else:
+            else:
+                py_result = _empty_py_result(
+                    dstype or "unknown",
+                    f"No checker available for {ctype}/{dstype}")
+        except Exception as e:
+            logger.exception("Quality check raised for dataset %s", dataset_id)
             py_result = _empty_py_result(
-                dstype or "unknown",
-                f"No checker available for {ctype}/{dstype}")
-    except Exception as e:
-        logger.exception("Quality check raised for dataset %s", dataset_id)
-        py_result = _empty_py_result(
-            dstype, str(e)[:200], severity="critical", failed=1)
-        py_result["failed_rules"] = [{
-            "rule": "exception", "category": "integrity",
-            "score": 0, "reason": str(e)[:200]
-        }]
-
-    # Fetch approved business rules for this connector to inject into the LLM context
-    approved_rules_rows = fetch_all(
-        "SELECT rule_text, rule_type FROM proposed_business_rules WHERE connector_id=%s AND status_id=2",
-        (ds["connector_id"],)
-    )
-    approved_business_rules = [r["rule_text"] for r in approved_rules_rows] if approved_rules_rows else None
-
-    llm_report = format_quality_report(
-        dataset_metadata={
-            "id":             ds["id"],
-            "name":           ds["dataset_name"],
-            "schema":         ds["schema_name"],
-            "type":           ds["dataset_type"],
-            "connector_type": ctype,
-            "connector_name": ds["connector_name"],
-            "source_system_type":  ds.get("source_system_type"),
-            "linked_service_name": ds.get("linked_service_name"),
-        },
-        py_result=py_result,
-        rulebook=rb_ctx.get("rulebook"),
-        rulebook_chunks=rb_ctx.get("chunks") or [],
-        previous_report=previous_py,
-        approved_business_rules=approved_business_rules,
-    )
-
-    # Extract deep metadata for discovery UI
-    row_count = py_result.get("row_count")
-    col_count = py_result.get("columns_scanned")
-    table_info = py_result.get("table_info") or {}
-    
-    # If it's a pipeline, we might have activities/runs
-    if dstype == "pipeline":
-        # row_count for pipeline could be total runs? 
-        # But usually we keep row_count for data assets.
-        pass
-
-    profiling_json = None
-    if table_info:
-        profiling_json = safe_json_dumps({
-            "tables": [{
-                "table_name":   table_info.get("table_name"),
-                "schema":       table_info.get("schema"),
-                "column_count": table_info.get("column_count"),
-                "columns":      table_info.get("columns", []),
-                "row_count":    table_info.get("row_count"),
-                "primary_keys": table_info.get("primary_keys", []),
-                "foreign_keys": table_info.get("foreign_keys", []),
+                dstype, str(e)[:200], severity="critical", failed=1)
+            py_result["failed_rules"] = [{
+                "rule": "exception", "category": "integrity",
+                "score": 0, "reason": str(e)[:200]
             }]
-        })
 
-    execute(
-        "UPDATE datasets SET "
-        "confidence_score=%s, pii_percentage=%s, outlier_count=%s, "
-        "quality_score=%s, last_profiled_at=%s, ai_analysis_json=%s, "
-        "row_count=%s, column_count=%s, profiling_json=COALESCE(%s, profiling_json) "
-        "WHERE id=%s",
-        (
-            float(llm_report.get("confidence_score") or py_result["confidence"] * 100),
-            float(py_result["pii_percentage"]),
-            int(py_result["outlier_count"]),
-            float(py_result["score"]),
-            datetime.datetime.utcnow(),
-            safe_json_dumps({"python": py_result, "llm": llm_report}),
-            row_count,
-            col_count,
-            profiling_json,
-            dataset_id,
-        ),
-    )
+        # Fetch approved business rules for this connector to inject into the LLM context
+        approved_rules_rows = fetch_all(
+            "SELECT rule_text, rule_type FROM proposed_business_rules WHERE connector_id=%s AND status_id=2",
+            (ds["connector_id"],)
+        )
+        approved_business_rules = [r["rule_text"] for r in approved_rules_rows] if approved_rules_rows else None
 
-    execute(
-        "INSERT INTO monitoring_runs (connector_id, dataset_id, run_type, status, "
-        "message, metrics_json, finished_at) "
-        "VALUES (%s, %s, 'quality', 'success', %s, %s, %s)",
-        (ds["connector_id"], dataset_id,
-         f"score={py_result['score']:.1f}",
-         safe_json_dumps({"python": py_result, "llm": llm_report}),
-         datetime.datetime.utcnow()),
-    )
+        llm_report = format_quality_report(
+            dataset_metadata={
+                "id":             ds["id"],
+                "name":           ds["dataset_name"],
+                "schema":         ds["schema_name"],
+                "type":           ds["dataset_type"],
+                "connector_type": ctype,
+                "connector_name": ds["connector_name"],
+                "source_system_type":  ds.get("source_system_type"),
+                "linked_service_name": ds.get("linked_service_name"),
+            },
+            py_result=py_result,
+            rulebook=rb_ctx.get("rulebook"),
+            rulebook_chunks=rb_ctx.get("chunks") or [],
+            previous_report=previous_py,
+            approved_business_rules=approved_business_rules,
+        )
 
-    try:
-        from controllers.alert_evaluator import evaluate_and_create_alerts
-        evaluate_and_create_alerts(dataset_id, ds, float(py_result["score"]), py_result, llm_report)
-    except Exception as e:
-        logger.error("Failed to evaluate and create alerts for dataset %s: %s", dataset_id, e)
+        # Attach token usage summary to llm_report
+        if isinstance(llm_report, dict):
+            llm_report["token_usage"] = tracker.summary()
 
-    return llm_report
+        # Extract deep metadata for discovery UI
+        row_count = py_result.get("row_count")
+        col_count = py_result.get("columns_scanned")
+        table_info = py_result.get("table_info") or {}
+        
+        # If it's a pipeline, we might have activities/runs
+        if dstype == "pipeline":
+            pass
+
+        profiling_json = None
+        if table_info:
+            profiling_json = safe_json_dumps({
+                "tables": [{
+                    "table_name":   table_info.get("table_name"),
+                    "schema":       table_info.get("schema"),
+                    "column_count": table_info.get("column_count"),
+                    "columns":      table_info.get("columns", []),
+                    "row_count":    table_info.get("row_count"),
+                    "primary_keys": table_info.get("primary_keys", []),
+                    "foreign_keys": table_info.get("foreign_keys", []),
+                }]
+            })
+
+        execute(
+            "UPDATE datasets SET "
+            "confidence_score=%s, pii_percentage=%s, outlier_count=%s, "
+            "quality_score=%s, last_profiled_at=%s, ai_analysis_json=%s, "
+            "row_count=%s, column_count=%s, profiling_json=COALESCE(%s, profiling_json) "
+            "WHERE id=%s",
+            (
+                float(llm_report.get("confidence_score") or py_result["confidence"] * 100),
+                float(py_result["pii_percentage"]),
+                int(py_result["outlier_count"]),
+                float(py_result["score"]),
+                datetime.datetime.utcnow(),
+                safe_json_dumps({"python": py_result, "llm": llm_report}),
+                row_count,
+                col_count,
+                profiling_json,
+                dataset_id,
+            ),
+        )
+
+        execute(
+            "INSERT INTO monitoring_runs (connector_id, dataset_id, run_type, status, "
+            "message, metrics_json, finished_at) "
+            "VALUES (%s, %s, 'quality', 'success', %s, %s, %s)",
+            (ds["connector_id"], dataset_id,
+             f"score={py_result['score']:.1f}",
+             safe_json_dumps({"python": py_result, "llm": llm_report}),
+             datetime.datetime.utcnow()),
+        )
+
+        try:
+            from controllers.alert_evaluator import evaluate_and_create_alerts
+            evaluate_and_create_alerts(dataset_id, ds, float(py_result["score"]), py_result, llm_report)
+        except Exception as e:
+            logger.error("Failed to evaluate and create alerts for dataset %s: %s", dataset_id, e)
+
+        return llm_report
 
 
 def run_quality_for_dataset(dataset_id: int) -> Optional[Dict[str, Any]]:

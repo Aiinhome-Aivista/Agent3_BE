@@ -45,15 +45,17 @@ def get_alert(alert_id: int, user: dict = Depends(get_current_user)):
     # If AI summary is missing, generate it dynamically using the Knowledge Graph prompt!
     if not row.get("ai_summary"):
         from utils.ai_helper import analyze_issue
-        ai_res = analyze_issue({
-            "alert_id": row["id"],
-            "category": row["category"],
-            "severity": row["severity"],
-            "title": row["title"],
-            "message": row["message"],
-            "connector": row.get("connector_name"),
-            "dataset": row.get("dataset_name"),
-        })
+        from utils.token_tracker import ProcessTokenTracker
+        with ProcessTokenTracker(process_name="alert_analysis", identifier=f"Alert_{alert_id}"):
+            ai_res = analyze_issue({
+                "alert_id": row["id"],
+                "category": row["category"],
+                "severity": row["severity"],
+                "title": row["title"],
+                "message": row["message"],
+                "connector": row.get("connector_name"),
+                "dataset": row.get("dataset_name"),
+            })
         row["ai_summary"] = ai_res.get("contextual_summary")
         row["ai_root_cause"] = ai_res.get("root_cause")
         row["ai_impact"] = ai_res.get("impact")

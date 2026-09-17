@@ -13,11 +13,11 @@ load_dotenv()
 
 def _config():
     return {
-        "host": os.getenv("MYSQL_HOST"),
-        "port": int(os.getenv("MYSQL_PORT")),
-        "user": os.getenv("MYSQL_USER"),
-        "password": os.getenv("MYSQL_PASSWORD"),
-        "database": os.getenv("MYSQL_NAME"),
+        "host": os.getenv("MYSQL_HOST") or "localhost",
+        "port": int(os.getenv("MYSQL_PORT") or 3306),
+        "user": os.getenv("MYSQL_USER") or "root",
+        "password": os.getenv("MYSQL_PASSWORD") or "",
+        "database": os.getenv("MYSQL_NAME") or "dq_sentinel",
         "charset": "utf8mb4",
         "cursorclass": DictCursor,
         "autocommit": False,
